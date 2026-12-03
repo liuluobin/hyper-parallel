@@ -22,6 +22,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from hyper_parallel.components.functional.aggregate_hidden import aggregate_hidden as functional_aggregate_hidden
 from hyper_parallel.components.ops import aggregate_hidden, ops
 from hyper_parallel.components.ops.impl import aggregate_hidden as implementation
 from hyper_parallel.components.ops.registry import ImplementationUnavailable
@@ -30,7 +31,7 @@ from tests.common.op_precision_suite import precision_cases
 
 
 class TestAggregateHidden(unittest.TestCase):
-    """Check native mathematics and public dispatch without accelerator requirements."""
+    """Check native mathematics and functional dispatch without accelerator requirements."""
 
     def setUp(self) -> None:
         """Keep process configuration and the resolution cache local to each test."""
@@ -38,11 +39,11 @@ class TestAggregateHidden(unittest.TestCase):
         self.addCleanup(ops.set_backends, previous)
         ops.set_backends({"aggregate_hidden": "native"})
 
-    def test_native_forward_and_gradients(self) -> None:
-        """The public entry covers low precision, short windows, masking and empty input VJPs."""
+    def test_native_and_functional_forward_and_gradients(self) -> None:
+        """Both entries cover low precision, short windows, masking and empty input VJPs."""
         for dtype in (torch.float32, torch.float16, torch.bfloat16):
             for case in precision_cases("aggregate_hidden", dtype):
-                for entry in (aggregate_hidden,):
+                for entry in (aggregate_hidden, functional_aggregate_hidden):
                     with self.subTest(dtype=dtype, case=case.name, entry=entry):
                         check_case(replace(case, operation=entry))
 
@@ -64,7 +65,7 @@ class TestAggregateHidden(unittest.TestCase):
         torch.testing.assert_close(x.grad.flatten(), torch.tensor([1.0, 10.0, 1.0]))
         torch.testing.assert_close(weight.grad.flatten(), torch.tensor([2.0, 4.0]))
 
-    def test_public_switches_native_omni_and_back(self) -> None:
+    def test_functional_switches_native_omni_and_back(self) -> None:
         """Changing config invalidates resolution and runs the real bridge around mocked kernels."""
         def forward(x, weight, *, mask):
             return x * weight[0] * mask.T.unsqueeze(-1)
@@ -83,7 +84,7 @@ class TestAggregateHidden(unittest.TestCase):
             mask = torch.tensor([[True, False, True]])
             with patch.object(torch.Tensor, "device", fake_device), \
                     patch.object(implementation, "require_package"), patch.object(torch.ops, "custom", custom):
-                output = aggregate_hidden(x, weight, mask)
+                output = functional_aggregate_hidden(x, weight, mask)
                 output.sum().backward()
             torch.testing.assert_close(output.flatten(), torch.tensor([2, 2, 0, 0, 2, 2], dtype=x.dtype))
             torch.testing.assert_close(x.grad.flatten(), torch.tensor([2, 2, 0, 0, 2, 2], dtype=x.dtype))
@@ -103,9 +104,9 @@ class TestAggregateHidden(unittest.TestCase):
         ):
             ops.set_backends({"aggregate_hidden": "omni"})
             with self.assertRaisesRegex((ValueError, RuntimeError), "omni"):
-                aggregate_hidden(x, weight, mask)
+                functional_aggregate_hidden(x, weight, mask)
             ops.set_backends({"aggregate_hidden": "auto"})
-            output = aggregate_hidden(x, weight, mask)
+            output = functional_aggregate_hidden(x, weight, mask)
         torch.testing.assert_close(output, x)
         self.assertIn(("aggregate_hidden", "standard", "native"), ops.used_backends())
 

@@ -19,8 +19,36 @@ from __future__ import annotations
 import torch
 
 from hyper_parallel.components import ops as operators
+from hyper_parallel.components.functional.mome import mome
 from tests.common.op_precision import PrecisionCase
 from tests.common.op_precision_inputs import Inputs
+
+
+def _convolution(x, weight, bias, info=None, *, dilation=1, mask=None):
+    """Evaluate causal convolution token by token with packed document resets."""
+    offsets = (0, x.shape[1]) if info is None else info.local_offsets
+    values, kernels = x.float(), weight.float()
+    offset = None if bias is None else bias.float()
+    results = []
+    for start, end in zip(offsets, offsets[1:]):
+        for token in range(start, end):
+            value = torch.zeros_like(x[:, token], dtype=torch.float32)
+            for tap in range(weight.shape[-1]):
+                source = token - (weight.shape[-1] - 1 - tap) * dilation
+                if source >= start:
+                    value = value + values[:, source] * kernels[:, 0, tap]
+            value = value.to(x.dtype)
+            if offset is not None:
+                value = value + offset.to(x.dtype)
+            results.append(value)
+    result = torch.stack(results, dim=1)
+    if mask is None:
+        return (result.float() * result.float().sigmoid()).to(x.dtype)
+    return x + result * mask[..., None].to(x.dtype)
+
+
+def _mome(x, mask, weight, bias=None):
+    return _convolution(x, weight, bias, mask=mask)
 
 
 def _grouped_mm(x, weight, offsets):
@@ -132,6 +160,18 @@ def expert_cases(dtype: torch.dtype, hardware: bool = False) -> list[PrecisionCa
         _restore, (cancelling_states, torch.tensor([0, 2, 1, 3, 4, 5]), precise_weights), precision_dtype=dtype,
     ))
     return cases
+
+
+def mome_cases(dtype: torch.dtype, hardware: bool = False) -> list[PrecisionCase]:
+    """Check functional MOME composition through the aggregate_hidden operator family."""
+    inputs = Inputs(dtype)
+    # The Omni aggregate-hidden kernel needs at least 384 hidden channels.
+    hidden = 512 if hardware else 8
+    mask = torch.tensor([[True, False, True, True, False], [False, True, True, False, True]])
+    return [PrecisionCase(
+        "aggregate_hidden", "standard", f"mome_bias_{bias is not None}", mome, _mome,
+        (inputs.tensor(2, 5, hidden), mask, inputs.tensor(hidden, 1, 3), bias), precision_dtype=dtype,
+    ) for bias in (None, inputs.tensor(hidden))]
 
 
 def _aggregate_hidden(input_tensor, weight, mask):

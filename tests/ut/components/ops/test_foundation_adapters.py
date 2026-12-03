@@ -15,6 +15,7 @@
 """Regression coverage for foundation-op ownership and migrated autograd bridges."""
 
 import ast
+from dataclasses import replace
 import inspect
 import sys
 import unittest
@@ -23,11 +24,17 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from hyper_parallel.components.functional.grouped_matmul import grouped_matmul as functional_grouped_matmul
+from hyper_parallel.components.functional.mhc_post import mhc_post as functional_mhc_post
+from hyper_parallel.components.functional.rms_norm import rms_norm as functional_rms_norm
+from hyper_parallel.components.functional.rotary_embedding import apply_rotary_pos_emb_interleave
+from hyper_parallel.components.functional.sinkhorn import sinkhorn as functional_sinkhorn
 from hyper_parallel.components.ops import ops
 from hyper_parallel.components.ops.impl import (
     aggregate_hidden, grouped_matmul, grouped_swiglu, mhc_post, moe_router, moe_token_permute, moe_token_unpermute,
     rms_norm, rope, sinkhorn, swiglu,
 )
+from tests.common.op_precision import check_case
 from tests.common.op_precision_suite import precision_cases
 
 
@@ -56,6 +63,26 @@ class TestFoundationAdapters(unittest.TestCase):
                 imports += [alias.name for node in ast.walk(tree) if isinstance(node, ast.Import)
                             for alias in node.names]
                 self.assertFalse([name for name in imports if name and "components.functional" in name])
+
+    def test_functional_entries_use_public_selection_and_preserve_gradients(self) -> None:
+        """Legacy signatures share native precision cases and register their actual backend use."""
+        def gmm(x, weight, ends):
+            return functional_grouped_matmul(x, weight, group_list=ends)
+
+        entries = {
+            "mhc_post": functional_mhc_post, "sinkhorn": functional_sinkhorn,
+            "rms_norm": functional_rms_norm, "grouped_matmul": gmm,
+        }
+        for family, operation in entries.items():
+            for case in precision_cases(family, torch.float32):
+                if case.variant != "standard":
+                    continue
+                with self.subTest(family=family, case=case.name):
+                    check_case(replace(case, operation=operation))
+        for case in precision_cases("rope", torch.float32):
+            if case.variant == "interleaved":
+                with self.subTest(family="rope", case=case.name):
+                    check_case(replace(case, operation=apply_rotary_pos_emb_interleave))
 
     def test_rms_norm_loads_kernel_without_functional(self) -> None:
         """The tuple-returning NPU kernel keeps epsilon and FP32-affine conversion."""

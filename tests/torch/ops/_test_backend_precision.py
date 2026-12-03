@@ -30,6 +30,7 @@ from hyper_parallel.components.ops.catalog import builtin_registry
 from hyper_parallel.components.ops._dependency import require_package
 from hyper_parallel.components.ops.registry import ImplementationUnavailable
 from tests.common.op_precision import PrecisionCase, check_case
+from tests.common.op_precision_experts import mome_cases
 from tests.common.op_precision_suite import (
     FAMILY_BUILDERS, backend_precision_dtypes, precision_cases, registered_backends,
 )
@@ -119,3 +120,20 @@ def _native_matrix():
 def test_native_precision(case: PrecisionCase) -> None:
     """Validate all native contracts against independent oracles on the NPU."""
     check_case(case, device=_device("npu"))
+
+
+def _mome_matrix():
+    """Exercise functional composition without registering another operator family."""
+    for backend in ("native", "omni"):
+        dtypes = (torch.float32, torch.float16, torch.bfloat16) if backend == "native" else (torch.bfloat16,)
+        for dtype in dtypes:
+            for case in mome_cases(dtype, hardware=True):
+                yield pytest.param(case, backend, id=f"mome/{backend}/{dtype}/{case.name}")
+
+
+@pytest.mark.parametrize("case,backend", list(_mome_matrix()))
+def test_mome_composition_precision(case: PrecisionCase, backend: str) -> None:
+    """Validate MOME outputs and VJPs through the configured aggregate-hidden backend."""
+    device = _device("npu")
+    _require_implementation(case.family, case.variant, backend, "npu")
+    check_case(case, backend=backend, device=device)

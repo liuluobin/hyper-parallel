@@ -20,6 +20,7 @@ import unittest
 import torch
 
 from hyper_parallel.components import ops as operators
+from hyper_parallel.components.functional.mome import mome
 from hyper_parallel.components.modules.attention.linear_attention_utils.sequence_layout import PackedSequenceInfo
 from tests.common.op_precision import check_case
 from tests.common.op_precision_suite import FAMILY_BUILDERS, precision_cases
@@ -51,6 +52,8 @@ class TestNativeContracts(unittest.TestCase):
             ("grouped_matmul", operators.grouped_matmul, (tensor(3, 2), tensor(2, 2, 3), torch.tensor([1, 3]))),
             ("grouped_swiglu", operators.grouped_swiglu,
              (tensor(3, 2), tensor(2, 3, 2), tensor(2, 2, 3), tensor(2, 3, 2), torch.tensor([1, 2]), tensor(3))),
+            ("mome", mome, (tensor(1, 3, 2), torch.tensor([[True, False, True]]),
+                                      tensor(2, 1, 2), tensor(2))),
         ]
         for family, operation, args in cases:
             with self.subTest(family=family):
@@ -94,6 +97,18 @@ class TestNativeContracts(unittest.TestCase):
         for ends in ([1], [2, 2], [4, 3]):
             with self.subTest(ends=ends), self.assertRaisesRegex(ValueError, "boundaries"):
                 operators.grouped_matmul(torch.ones(3, 4), torch.ones(2, 4, 5), torch.tensor(ends))
+
+    def test_masked_mome_has_zero_parameter_gradients(self) -> None:
+        """An all-false update mask preserves the residual exactly and returns zero parameter gradients."""
+        x = torch.ones(1, 4, 2, requires_grad=True)
+        weight = torch.ones(2, 1, 3, requires_grad=True)
+        bias = torch.ones(2, requires_grad=True)
+        output = mome(x, torch.zeros(1, 4, dtype=torch.bool), weight, bias)
+        torch.testing.assert_close(output, x, atol=0, rtol=0)
+        output.sum().backward()
+        for parameter in (weight, bias):
+            torch.testing.assert_close(parameter.grad, torch.zeros_like(parameter), atol=0, rtol=0)
+        torch.testing.assert_close(x.grad, torch.ones_like(x), atol=0, rtol=0)
 
     def test_sinkhorn_is_positive_and_doubly_stochastic(self) -> None:
         """Large, finite logits must produce finite nonnegative approximately normalized matrices."""

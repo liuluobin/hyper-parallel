@@ -4,7 +4,7 @@
 
 OpSelect 让高性能模块通过统一的算子接口调用不同硬件上的实现。训练时可按设备自动选择融合算子，也可用同一份模型配置把单个算子族切换到基础 PyTorch 参考实现，用于精度定位。
 
-当前阶段提供选型框架、Ops 实现、YAML/CLI 配置及首步报告。现有 functional、module、并行 wrapper 和整网示例的调用迁移在后续 PR 中合入；配置作用于已经直接调用公共 Ops 接口的代码。
+已接入 RMSNorm、SwiGLUMLP、SharedExpert、两套 GroupedExperts、MegaGate、mHC Post/PipelinedMhc，以及 GQA/MLA 的 RoPE 调用。普通 EP/MoonEP 的重排与恢复也通过公共接口选型。注意力和序列算子的其余调用迁移由第二阶段的对应任务推进；配置只作用于已经调用公共 Ops 的路径。
 
 ## 快速开始
 
@@ -28,7 +28,7 @@ ops:
 
 ## 选型如何生效
 
-公共算子不接收 `backend` 参数，后端统一由 YAML 的 `ops:` 或 `ops.set_backends()` 配置。旧 `mhc_post`、`grouped_swiglu`、`causal_conv1d`、`gdn`、`kda` 的 `backend=` 调用应迁移为对应 family 配置；未配置的族统一使用 `auto`。
+公共算子不接收 `backend` 参数，后端统一由 YAML 的 `ops:` 或 `ops.set_backends()` 配置。旧 `mhc_post`（包括 functional 入口）、`grouped_swiglu`、`causal_conv1d`、`gdn`、`kda` 的 `backend=` 调用应迁移为对应 family 配置；未配置的族统一使用 `auto`。
 
 1. **配置加载。** Trainer 校验算子族名、重复键和值类型。显式实现名必须在该族的注册目录中存在。
 2. **模块调用。** 算子族对应一个 YAML 键。每个变体对应一种调用契约，规定输入、输出、布局、数据类型和梯度。例如 `swiglu(x)` 接收拼接后的 Gate/Up，`swiglu_clamped(gate, up, limit)` 接收分开的输入。模块通过函数入口确定变体，`ops.swiglu` 为两个变体提供同一个选择值。
@@ -94,6 +94,13 @@ swiglu    standard     native
 
 Attention 公共入口与模块目录使用一致的完整名称：`grouped_query_attention`、`multi_latent_attention`（含 `multi_latent_attention_with_stats`）和 `deepseek_sparse_attention_*`。稀疏注意力配置键及族文件统一为 [`deepseek_sparse_attention`](../../hyper_parallel/components/ops/impl/deepseek_sparse_attention.py)，原 `dsa_sparse_attention` 配置和入口、`gqa_attention` 和 `mla_attention*` 入口需迁移到对应的新名称。
 
+`functional.aggregate_hidden` 转调公共 `components.ops.aggregate_hidden`，使用独立的
+`ops: {aggregate_hidden: native}` 配置。输入为 `[S,B,H]`，滤波器为 `[K,H]`，布尔掩码为 `[B,S]`；
+最后一个滤波器 tap 对应当前位置，左侧越界按零填充。掩码只将对应输出清零，不屏蔽这些位置对后续输出的贡献。
+`functional.mome` 组合布局适配、可选 bias、输出掩码和残差，仅调用公共 `ops.aggregate_hidden`，
+后端通过 `aggregate_hidden` 配置，不再维护独立的 `mome` 算子族。聚合先恢复输入 dtype，再加 bias；
+低精度下不等同于卷积与 bias 融合后仅舍入一次。
+
 ### 后端依赖与使用限制
 
 - `torch_grouped_mm` 要求 BF16 输入、CUDA compute capability 8.0 或更高，以及 PyTorch 提供的 grouped matmul。`sdpa` 使用 PyTorch 的 `scaled_dot_product_attention`。[Grouped Matmul 实现](../../hyper_parallel/components/ops/impl/grouped_matmul.py) · [Attention 实现](../../hyper_parallel/components/ops/impl/attention.py)
@@ -103,11 +110,14 @@ Attention 公共入口与模块目录使用一致的完整名称：`grouped_quer
 - 融合 GDN 要求 chunk size 64、Q/K/V head dim 128、BF16 Q/K/V/beta 和 FP32 gate。融合 KDA 要求 chunk size 64、head dim 128、BF16 Q/K/V 和 `-5 <= lower_bound < 0`；Triton 路径还要求 BF16 gate/beta，AscendC 路径要求 Q/K/V head 数相同。融合短卷积要求非空输入和 dilation 1；AscendC 还要求 kernel width 2/3/4、通道数为 16 的倍数及匹配的 FP16/BF16 输入、权重和可选 bias。[GDN](../../hyper_parallel/components/ops/impl/gdn.py) · [KDA](../../hyper_parallel/components/ops/impl/kda.py) · [短卷积](../../hyper_parallel/components/ops/impl/causal_conv1d.py)
 - GDN、KDA 和短卷积的公共接口提供本地零状态计算。跨 rank 递归状态和卷积 halo 仍由原 CP wrapper 管理，其接入迁移在后续 PR 中提供。[KDA 上下文并行](kda_context_parallel.zh.md) · [GDN 与 KDA 的 TND 路径](linear_attention_tnd_cp.md)
 - DeepSeek 稀疏算子的融合限制需按 variant 判断。`compressed_banks/cann` 要求 BF16、D512 和 window 128，TopK 需满足后端的形状约束；A2/A3 在带 compressed TopK 时要求压缩比 4，不支持压缩比 2。`absorbed_with_stats/cann` 优先使用 torch-npu 的 `npu_sparse_flash_attention_grad`，旧版本才依赖扩展的反向接口。两个 packed teacher KL 的 CANN 路径保留融合反向，并用分块 FP32 log-softmax 计算标量损失，避免概率截断；这部分重算有额外计算成本。[稀疏注意力](../../hyper_parallel/components/ops/impl/deepseek_sparse_attention.py) · [KL 实现](../../hyper_parallel/components/ops/impl/dsa_indexer_kl.py)
+- RMSNorm 的 `use_fused_ops` 保留旧成员选择，两个成员的实际算子后端均由 `ops.rms_norm` 控制；权重表示及舍入顺序保持不变。尚未迁移的模块配置仍保持原有行为。
 - `moe_token_unpermute` 保留调用者传入的路由权重精度；native 按输入 dtype 的类型提升规则完成加权和累加，最终输出 dtype 与 expert states 一致，NPU 后端直接传入原始权重。需要权重舍入时，在调用前显式使用 `weights.to(states.dtype)`；算子内部不再预先舍入权重。
 
 ## 在高性能模块中接入
 
-从 `hyper_parallel.components.ops` 导入对应函数，在 `forward` 里直接调用。模块继续管理权重、投影和 checkpoint 转换。以下片段展示后续模块迁移采用的调用约定：
+SwiGLU 的 clamp 与精度策略统一在 `functional.swiglu`；GQA/MLA 的 BSND 旋转统一复用 `functional.rotary_embedding.apply_rotary_pos_emb_bsnd`，其 interleaved 分支调用单 Tensor 变体。Q/K 半布局组合使用 `functional.apply_rotary_pos_emb`，替代原 `ops.rope_qk`。旧 functional token permutation/unpermutation 通过适配保留双返回值、int32 逆映射及 `probs=None` 语义，内部同样使用进程后端配置。
+
+module 可以调用 functional 或 ops：需要复用算法组合、布局适配或精度策略时调用 functional，仅需要原子算子时可直接调用 ops。functional 通过 ops 公共接口执行算子，后端选择统一留在 ops。模块继续管理权重、状态、投影和 checkpoint 转换。以下展示原子算子的直接调用：
 
 ```python
 from hyper_parallel.components.ops import swiglu
@@ -117,6 +127,8 @@ def forward(self, x):
     gate_up = self.linear_fc1(x)
     return self.linear_fc2(swiglu(gate_up))
 ```
+
+最终目标是由 ops 完成本地算子的硬件解耦：functional/module 的算法与接口调用不随 CPU/CUDA/NPU 或后端切换而改变，不直接加载厂商扩展、调用硬件内核、导入 `ops.impl` 或按设备/fused 开关绕过选型。普通 Torch 组合和跟随输入设备分配张量可以保留。当前仍有旧 RoPE、Grouped Matmul 兼容分支及 EP 重排选择等缺口，不能将支持矩阵解读为完整模块迁移已完成；详见[硬件边界审视](../contributing/op_select_development.zh.md#43-当前基础与专家接入的硬件边界审视)。
 
 ## 设置和查询后端
 
@@ -165,7 +177,7 @@ output.sum().backward()
 print(ops.used_backends())
 ```
 
-第三方 step-end callback 可以读取 `ops.used_backends()`。现有高性能模块替换、具体模型和 recipe 接入随第二阶段 PR 提供，届时再补完整 Trainer 训练示例和兼容性验证。
+第三方 step-end callback 可以读取 `ops.used_backends()`。基础与专家模块可直接用于普通 PyTorch 和 Transformers Trainer，无需训练流程 wrapper。离线 Qwen3-MoE 的替换、梯度及 Trainer 单步回归见[接入测试](../../tests/ut/auto_models/models/qwen3_moe/test_qwen3_moe_op_select.py)，真实后端与模块的验收要求见[开发与验收标准](../contributing/op_select_development.zh.md)。
 
 ## 注册新算子族或后端
 

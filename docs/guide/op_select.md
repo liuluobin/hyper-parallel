@@ -4,7 +4,7 @@
 
 OpSelect gives high-performance modules a common operator interface across hardware backends. During training, you can let OpSelect select fused implementations for the target device or switch one operator family to its PyTorch reference implementation to diagnose numerical differences.
 
-This stage provides backend selection, Ops implementations, YAML/CLI configuration, and first-step reporting. Migration of existing functional and module call sites, parallel wrappers, and model recipes follows in a separate PR. Settings apply to code that already calls the public Ops interfaces.
+Basic and expert module calls now use OpSelect: RMSNorm, SwiGLUMLP, SharedExpert, both GroupedExperts implementations, MegaGate, mHC Post/PipelinedMhc, and GQA/MLA RoPE. Ordinary EP/MoonEP permutation and restoration also use the public operators. Remaining attention and sequence call sites are covered by their phase-two tasks.
 
 ## Quick start
 
@@ -28,7 +28,7 @@ Use `--ops.<family>=<implementation>` to add or override a selection, for exampl
 
 ## How backend selection works
 
-Public operators do not accept a `backend` argument. Configure backends through YAML `ops:` or `ops.set_backends()`. Migrate legacy `backend=` calls for `mhc_post`, `grouped_swiglu`, `causal_conv1d`, `gdn` and `kda` to the corresponding family setting. Omitted families always use `auto`.
+Public operators do not accept a `backend` argument. Configure backends through YAML `ops:` or `ops.set_backends()`. Migrate legacy `backend=` calls for `mhc_post` (including its functional entry), `grouped_swiglu`, `causal_conv1d`, `gdn` and `kda` to the corresponding family setting. Omitted families always use `auto`.
 
 1. **Configuration load.** The Trainer validates family names, duplicate keys, and value types. An explicit implementation name must be registered for the family.
 2. **Module call.** Each operator family corresponds to one YAML key. A variant defines a call contract, including inputs, outputs, layout, dtype, and gradient behavior. For example, `swiglu(x)` takes a packed gate and up projection, while `swiglu_clamped(gate, up, limit)` takes separate inputs. The function called by the module determines the variant. Both variants read the same `ops.swiglu` value.
@@ -94,6 +94,15 @@ Configuration remains family-scoped. The public function determines the variant,
 
 Attention entry points use the same full names as the module directories: `grouped_query_attention`, `multi_latent_attention` (including `multi_latent_attention_with_stats`), and `deepseek_sparse_attention_*`. The sparse attention configuration key and family file are named [`deepseek_sparse_attention`](../../hyper_parallel/components/ops/impl/deepseek_sparse_attention.py). Migrate configurations and entry points using `dsa_sparse_attention`, and entry points using `gqa_attention` or `mla_attention*`, to the corresponding new names.
 
+`functional.aggregate_hidden` delegates to the public `components.ops.aggregate_hidden` entry point and uses
+its own `ops: {aggregate_hidden: native}` setting. States are `[S,B,H]`, taps `[K,H]`, and the Boolean mask
+`[B,S]`. The last tap multiplies the current token; earlier positions use left zero padding. The mask zeros
+output positions without excluding those states from later outputs.
+`functional.mome` composes layout conversion, optional bias, output masking and a residual through the public
+`ops.aggregate_hidden` entry. Configure its backend with `aggregate_hidden`; there is no separate `mome`
+operator family. Aggregation restores the input dtype before bias addition, which differs from a single
+rounding of fused convolution-plus-bias at low precision.
+
 ### Backend requirements and limits
 
 - `torch_grouped_mm` requires BF16 inputs, CUDA compute capability 8.0 or later, and PyTorch grouped matmul support. `sdpa` uses PyTorch's `scaled_dot_product_attention`. [Grouped matmul implementation](../../hyper_parallel/components/ops/impl/grouped_matmul.py) · [Attention implementations](../../hyper_parallel/components/ops/impl/attention.py)
@@ -103,11 +112,14 @@ Attention entry points use the same full names as the module directories: `group
 - Fused GDN requires chunk size 64, Q/K/V head dimension 128, BF16 Q/K/V/beta, and FP32 gate. Fused KDA requires chunk size 64, head dimension 128, BF16 Q/K/V, and `-5 <= lower_bound < 0`; Triton additionally requires BF16 gate/beta, while AscendC requires equal Q/K/V head counts. Fused short convolution requires nonempty inputs and dilation 1; AscendC additionally requires kernel width 2/3/4, channels divisible by 16, and matching FP16/BF16 input, weight, and optional bias dtypes. [GDN](../../hyper_parallel/components/ops/impl/gdn.py) · [KDA](../../hyper_parallel/components/ops/impl/kda.py) · [Short convolution](../../hyper_parallel/components/ops/impl/causal_conv1d.py)
 - The public GDN, KDA, and short-convolution interfaces provide local zero-state computation. Existing CP wrappers continue to own recurrent state and convolution halos; their OpSelect integration follows in the migration PR. [KDA context parallelism](kda_context_parallel.md) · [TND paths for GDN and KDA](linear_attention_tnd_cp.md)
 - DeepSeek fused limits differ by variant. `compressed_banks/cann` requires BF16, D512, window 128, and TopK shapes accepted by the backend. A2/A3 requires compression ratio 4 with compressed TopK and does not support ratio 2 in this path. `absorbed_with_stats/cann` prefers torch-npu's `npu_sparse_flash_attention_grad`; older versions require the extension backward API. The two packed teacher KL variants retain fused CANN gradients and compute the scalar loss with chunked FP32 log-softmax to avoid probability clipping, at additional computational cost. [Sparse attention](../../hyper_parallel/components/ops/impl/deepseek_sparse_attention.py) · [KL implementation](../../hyper_parallel/components/ops/impl/dsa_indexer_kl.py)
+- RMSNorm retains legacy member selection through `use_fused_ops`; both members now resolve their numerical backend through `ops.rms_norm`, preserving scale representation and rounding order. Other unmigrated module options retain their existing behavior.
 - `moe_token_unpermute` preserves the caller's route-weight precision. Native weighting and accumulation follow Torch dtype promotion and return the expert-state dtype; NPU receives the original weights. Cast explicitly with `weights.to(states.dtype)` before calling if weight rounding is required.
 
 ## Integrate OpSelect into a module
 
-Import the operator from `hyper_parallel.components.ops` and call it directly in `forward`. The module continues to own its weights, projections, and checkpoint conversions. This snippet illustrates the convention for the subsequent module migration:
+SwiGLU clamp and precision policies live in `functional.swiglu`. GQA and MLA share `functional.rotary_embedding.apply_rotary_pos_emb_bsnd`, whose interleaved path uses the single-tensor variant. Use `functional.apply_rotary_pos_emb` for half-layout Q/K composition instead of the former `ops.rope_qk`. Legacy functional token permutation and unpermutation retain their two-result, int32 inverse-map and optional-probability contracts through adapters to configured ops.
+
+Modules may call functional or ops: reuse functional for algorithm composition, layout adaptation and precision policies, or call ops directly for an atomic operator. Functional calls public ops interfaces, while backend selection remains in ops. Modules own parameters, state, projections and checkpoint conversions. This example calls an atomic operator directly:
 
 ```python
 from hyper_parallel.components.ops import swiglu
@@ -117,6 +129,8 @@ def forward(self, x):
     gate_up = self.linear_fc1(x)
     return self.linear_fc2(swiglu(gate_up))
 ```
+
+The final goal is for ops to own the local-operator hardware boundary. Functional and module algorithms and calls should remain unchanged across supported CPU/CUDA/NPU devices and backends. They should not load vendor extensions, call hardware kernels, import `ops.impl`, or bypass selection through device/fused switches. Ordinary Torch composition and allocations following the input device remain valid. Legacy RoPE, grouped-matmul compatibility branches and EP permutation selection still have gaps; the support matrix does not imply complete module migration. See the [hardware-boundary audit](../contributing/op_select_development.zh.md#43-当前基础与专家接入的硬件边界审视).
 
 ## Set and inspect backends
 
@@ -165,7 +179,7 @@ output.sum().backward()
 print(ops.used_backends())
 ```
 
-A third-party step-end callback can query `ops.used_backends()`. Migration of existing high-performance modules, concrete model call sites, and recipes follows in the second PR, together with full Trainer examples and integration validation.
+Third-party step-end callbacks can inspect `ops.used_backends()`. Basic/expert modules work directly in PyTorch and Transformers Trainer without a training wrapper. See the [offline Qwen3-MoE regression](../../tests/ut/auto_models/models/qwen3_moe/test_qwen3_moe_op_select.py) and the [development and acceptance requirements](../contributing/op_select_development.zh.md).
 
 ## Register an operator family or backend
 
