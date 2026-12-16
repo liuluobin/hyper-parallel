@@ -915,6 +915,15 @@ class BaseTrainer(Stateful, ABC):
                 "no checkpoint callback registered."
             )
 
+        affinity_mode = os.environ.get("HP_CPU_AFFINITY", os.environ.get("HP_CPU_PLACEMENT"))
+        if affinity_mode == "a5" and get_device_type() != "npu":
+            raise ValueError("HP_CPU_AFFINITY=a5 requires an NPU worker")
+        if affinity_mode in ("auto", "a5") and get_device_type() == "npu":
+            from hyper_parallel.trainer.callbacks.cpu_affinity_callback import CpuAffinityCallback
+
+            self.cpu_affinity_callback = CpuAffinityCallback(self, mode=affinity_mode)
+            self._callbacks.append(self.cpu_affinity_callback)
+
     @recovery_train_initialized
     def on_train_begin(self) -> None:
         """Run all registered callbacks at the start of training."""
@@ -1611,6 +1620,9 @@ class BaseTrainer(Stateful, ABC):
 
     def abort_profilers(self) -> None:
         """Release process-local profiling resources while preserving a training error."""
+        placement = getattr(self, "cpu_affinity_callback", None)
+        if placement is not None:
+            placement.close()
         try:
             memory_profiler.abort()
         # Cleanup must also preserve the training error if interrupted.
@@ -1626,6 +1638,9 @@ class BaseTrainer(Stateful, ABC):
 
     def destroy_distributed(self) -> None:
         """Synchronize all ranks and tear down the distributed process group."""
+        placement = getattr(self, "cpu_affinity_callback", None)
+        if placement is not None:
+            placement.close()
         graph_compiler = getattr(self, "graph_compiler", None)
         if graph_compiler is not None:
             graph_compiler.close()
